@@ -5,6 +5,11 @@ on:
     # Run every Monday at 04:00 UTC
     - cron: "0 4 * * 1"
   workflow_dispatch:
+    inputs:
+      validate_only:
+        description: Validate DNS without pushing a branch or creating a PR
+        type: boolean
+        default: true
 
 concurrency:
   group: homepage-dns
@@ -36,6 +41,7 @@ jobs:
           CLOUDFLARE_ZONE_ID: ${{ vars.CLOUDFLARE_ZONE_ID }}
 
       - name: Open PR if changed
+        if: github.ref == 'refs/heads/master' && (github.event_name == 'schedule' || !inputs.validate_only)
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

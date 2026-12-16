@@ -55,6 +55,8 @@ class DiscoveryTests(unittest.TestCase):
         for data in (
             {"success": False, "result": [], "result_info": {}},
             {"success": True, "result": ["invalid record"], "result_info": {}},
+            {"success": True, "result": [record("blog.lfkdsk.org")],
+             "result_info": {"page": 1, "total_pages": 2}},
             {"success": True, "result": [], "result_info": {"cursor": "next"}},
         ):
             with self.subTest(data=data):

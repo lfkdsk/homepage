@@ -68,6 +68,8 @@ def fetch_dns_records(token: str, zone_id: str) -> list[dict]:
             batch = data["result"]
             if data["success"] is not True or not isinstance(batch, list) or not isinstance(info, dict):
                 raise ValueError
+            if "page" in info or "total_pages" in info:
+                raise ValueError  # An unexpected offset response may be incomplete.
             next_cursor = info.get("cursor")
             if next_cursor is not None and (
                 not isinstance(next_cursor, str) or not next_cursor or
@@ -262,8 +264,13 @@ def main() -> int:
         summary(f"{exc} Previous homepage retained.")
         return 1
 
-    html = render(public_hosts(records, meta), meta)
-    if OUTPUT_FILE.exists() and without_timestamp(OUTPUT_FILE.read_text(encoding="utf-8")) == without_timestamp(html):
+    hosts = set(public_hosts(records, meta))
+    previous = OUTPUT_FILE.read_text(encoding="utf-8") if OUTPUT_FILE.exists() else ""
+    old_hosts = set(re.findall(r'<div class="full-domain">([^<]+)</div>', previous))
+    summary(f"Public cards: {len(old_hosts)} → {len(hosts)} "
+            f"(+{len(hosts - old_hosts)}, -{len(old_hosts - hosts)}).")
+    html = render(sorted(hosts), meta)
+    if previous and without_timestamp(previous) == without_timestamp(html):
         summary("Public DNS list unchanged; no page update.")
         return 0
     OUTPUT_FILE.write_text(html, encoding="utf-8")
