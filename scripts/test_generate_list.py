@@ -30,6 +30,7 @@ class DiscoveryTests(unittest.TestCase):
                         record("*.lfkdsk.org", tags=tag), record("mail.lfkdsk.org", tags=tag)], "next"),
             page([record("NEW.lfkdsk.org.", tags=tag),
                         record("new.lfkdsk.org", "A", tag),
+                        dict(record("free.lfkdsk.org"), comment="homepage:public"),
                         record("deep.new.lfkdsk.org", tags=tag),
                         record("bad.lfkdsk.org", "TXT", tag),
                         record("other.example.com", tags=tag)]),
@@ -37,7 +38,7 @@ class DiscoveryTests(unittest.TestCase):
         with patch.object(generator, "build_opener", return_value=opener):
             rows = generator.fetch_dns_records("test-token", "a" * 32)
         self.assertEqual(generator.public_hosts(rows, {"blog.lfkdsk.org": {"publish": True}}),
-                         ["blog.lfkdsk.org", "new.lfkdsk.org"])
+                         ["blog.lfkdsk.org", "free.lfkdsk.org", "new.lfkdsk.org"])
         self.assertIn("cursor=next", opener.open.call_args.args[0].full_url)
 
     def test_second_page_502_rejects_partial_data(self):

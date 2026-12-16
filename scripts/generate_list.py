@@ -103,7 +103,9 @@ def public_hosts(records: list[dict], meta: dict) -> list[str]:
         label = name.removesuffix(f".{DOMAIN}")
         if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) or label in EXCLUDE:
             continue
-        if meta.get(name, {}).get("publish") is True or "homepage:public" in record.get("tags", []):
+        opted_in = ("homepage:public" in record.get("tags", []) or
+                    record.get("comment") == "homepage:public")
+        if meta.get(name, {}).get("publish") is True or opted_in:
             names.add(name)
     return sorted(names)
 
