@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
-"""
-Scan lfkdsk.org subdomains via certificate transparency logs (crt.sh),
-filter to only live subdomains, and regenerate list.html.
-"""
+"""Update the public homepage from Cloudflare's authoritative DNS inventory."""
 import hashlib
 import json
+import os
+import re
 import sys
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
-
-try:
-    import requests
-except ImportError:
-    print("requests not installed, run: pip install requests", file=sys.stderr)
-    sys.exit(1)
+from urllib.error import URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 DOMAIN = "lfkdsk.org"
 SCRIPT_DIR = Path(__file__).parent
@@ -44,67 +39,88 @@ def stable_color(subdomain: str) -> str:
     return PALETTE[h % len(PALETTE)]
 
 
-def fetch_subdomains() -> list[str]:
-    url = f"https://crt.sh/?q=%.{DOMAIN}&output=json"
-    print(f"Querying crt.sh for *.{DOMAIN} ...", flush=True)
-    try:
-        resp = requests.get(url, timeout=60)
-        resp.raise_for_status()
-        data = resp.json()
-    except Exception as exc:
-        print(f"WARNING: crt.sh unavailable ({exc}), skipping discovery.", file=sys.stderr)
-        return []
-
-    seen: set[str] = set()
-    for entry in data:
-        for name in entry.get("name_value", "").split("\n"):
-            name = name.strip().lstrip("*.")
-            if not name.endswith(f".{DOMAIN}"):
-                continue
-            prefix = name[: -len(f".{DOMAIN}")]
-            # Skip wildcards, nested subdomains, and excluded prefixes
-            if not prefix or "." in prefix or prefix in EXCLUDE:
-                continue
-            seen.add(name)
-
-    result = sorted(seen)
-    print(f"Found {len(result)} subdomains via crt.sh: {', '.join(result)}")
-    return result
+class DiscoveryError(Exception):
+    """The inventory was unavailable or incomplete."""
 
 
-def is_alive(subdomain: str, timeout: int = 8) -> bool:
-    """Return True if the subdomain responds to an HTTP(S) request."""
-    for scheme in ("https", "http"):
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fetch_dns_records(token: str, zone_id: str) -> list[dict]:
+    if not token or not re.fullmatch(r"[0-9a-fA-F]{32}", zone_id):
+        raise DiscoveryError("Set CLOUDFLARE_DNS_TOKEN and CLOUDFLARE_ZONE_ID.")
+    endpoint = f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records"
+    records = []
+    opener = build_opener(NoRedirect())
+    cursor = ""
+    seen_cursors = {cursor}
+    while True:
+        query = urlencode({"cursor": cursor, "per_page": 100, "order": "name"})
+        request = Request(f"{endpoint}?{query}", headers={
+            "Authorization": f"Bearer {token}", "Accept": "application/json",
+        })
         try:
-            resp = requests.head(
-                f"{scheme}://{subdomain}",
-                timeout=timeout,
-                allow_redirects=True,
-                headers={"User-Agent": "subdomain-checker/1.0"},
-            )
-            # Any HTTP response means the host is up
-            print(f"  [alive]  {subdomain}  ({scheme}, {resp.status_code})")
-            return True
-        except requests.exceptions.ConnectionError:
-            pass
-        except requests.exceptions.Timeout:
-            pass
-        except Exception:
-            pass
-    print(f"  [dead]   {subdomain}")
-    return False
+            with opener.open(request, timeout=20) as response:
+                data = json.load(response)
+            info = data["result_info"]
+            batch = data["result"]
+            if data["success"] is not True or not isinstance(batch, list) or not isinstance(info, dict):
+                raise ValueError
+            if "page" in info or "total_pages" in info:
+                raise ValueError  # An unexpected offset response may be incomplete.
+            next_cursor = info.get("cursor")
+            if next_cursor is not None and (
+                not isinstance(next_cursor, str) or not next_cursor or
+                next_cursor in seen_cursors or not batch or len(seen_cursors) >= 1000
+            ):
+                raise ValueError
+            if any(not isinstance(record, dict) or not isinstance(record.get("name"), str)
+                   or not isinstance(record.get("type"), str)
+                   or not isinstance(record.get("tags", []), list) for record in batch):
+                raise ValueError
+        except (URLError, OSError, ValueError, KeyError, TypeError):
+            # Never print headers, raw responses, record names, or provider credentials.
+            raise DiscoveryError("Cloudflare DNS lookup failed or returned an incomplete inventory.") from None
+        records.extend(batch)
+        if next_cursor is None:
+            break
+        cursor = next_cursor
+        seen_cursors.add(cursor)
+    if not any(r["name"].rstrip(".").lower() == DOMAIN or
+               r["name"].rstrip(".").lower().endswith(f".{DOMAIN}") for r in records):
+        raise DiscoveryError("No records found for the expected zone.")
+    return records
 
 
-def filter_alive(subdomains: list[str], workers: int = 10) -> list[str]:
-    """Check all subdomains in parallel, return only live ones."""
-    print(f"\nChecking liveness of {len(subdomains)} subdomains ...", flush=True)
-    alive: dict[str, bool] = {}
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        future_to_sub = {pool.submit(is_alive, s): s for s in subdomains}
-        for future in as_completed(future_to_sub):
-            sub = future_to_sub[future]
-            alive[sub] = future.result()
-    return sorted(s for s, ok in alive.items() if ok)
+def public_hosts(records: list[dict], meta: dict) -> list[str]:
+    names = set()
+    for record in records:
+        if record["type"] not in {"A", "AAAA", "CNAME"}:
+            continue
+        name = record["name"].rstrip(".").lower()
+        if not name.endswith(f".{DOMAIN}"):
+            continue
+        label = name.removesuffix(f".{DOMAIN}")
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) or label in EXCLUDE:
+            continue
+        opted_in = ("homepage:public" in record.get("tags", []) or
+                    record.get("comment") == "homepage:public")
+        if meta.get(name, {}).get("publish") is True or opted_in:
+            names.add(name)
+    return sorted(names)
+
+
+def summary(message: str) -> None:
+    print(message, flush=True)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as output:
+            output.write(message + "\n")
+
+
+def without_timestamp(html: str) -> str:
+    return re.sub(r"(?<=自动生成于 )\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC(?=</p>)", "", html)
 
 
 def build_card(subdomain: str, meta: dict) -> str:
@@ -126,8 +142,9 @@ def build_card(subdomain: str, meta: dict) -> str:
 
 def render(subdomains: list[str], meta: dict) -> str:
     cards = "\n\n".join(build_card(s, meta) for s in subdomains)
-    year = datetime.now().year
-    updated = datetime.now().strftime("%Y-%m-%d %H:%M UTC")
+    now = datetime.now(UTC)
+    year = now.year
+    updated = now.strftime("%Y-%m-%d %H:%M UTC")
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -219,7 +236,7 @@ def render(subdomains: list[str], meta: dict) -> str:
     <div class="container">
         <header>
             <h1>lfkdsk.org</h1>
-            <div class="subtitle">所有可用的子域名</div>
+            <div class="subtitle">公开子域名</div>
         </header>
 
         <div class="grid">
@@ -236,30 +253,30 @@ def render(subdomains: list[str], meta: dict) -> str:
 """
 
 
-def main():
-    meta = json.loads(META_FILE.read_text()) if META_FILE.exists() else {}
+def main() -> int:
+    meta = json.loads(META_FILE.read_text(encoding="utf-8"))
+    try:
+        records = fetch_dns_records(
+            os.environ.get("CLOUDFLARE_DNS_TOKEN", ""),
+            os.environ.get("CLOUDFLARE_ZONE_ID", ""),
+        )
+    except DiscoveryError as exc:
+        summary(f"{exc} Previous homepage retained.")
+        return 1
 
-    # Base list: all subdomains explicitly configured in metadata
-    known = set(meta.keys())
-
-    # Supplement with crt.sh discoveries (catches new subdomains not yet in metadata)
-    discovered = set(fetch_subdomains())
-
-    # Merge candidates
-    candidates = sorted(known | discovered)
-
-    # Keep only subdomains that are actually reachable right now
-    live = filter_alive(candidates)
-
-    if not live:
-        print("No live subdomains found, aborting.", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"\nLive subdomains ({len(live)}): {', '.join(live)}")
-    html = render(live, meta)
-    OUTPUT_FILE.write_text(html)
-    print(f"Written to {OUTPUT_FILE}")
+    hosts = set(public_hosts(records, meta))
+    previous = OUTPUT_FILE.read_text(encoding="utf-8") if OUTPUT_FILE.exists() else ""
+    old_hosts = set(re.findall(r'<div class="full-domain">([^<]+)</div>', previous))
+    summary(f"Public cards: {len(old_hosts)} → {len(hosts)} "
+            f"(+{len(hosts - old_hosts)}, -{len(old_hosts - hosts)}).")
+    html = render(sorted(hosts), meta)
+    if previous and without_timestamp(previous) == without_timestamp(html):
+        summary("Public DNS list unchanged; no page update.")
+        return 0
+    OUTPUT_FILE.write_text(html, encoding="utf-8")
+    summary("Public DNS list changed; generated a page for review.")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
