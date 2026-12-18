@@ -18,7 +18,7 @@ META_FILE = SCRIPT_DIR / "subdomains-meta.json"
 OUTPUT_FILE = REPO_DIR / "list.html"
 
 # Subdomains to exclude from the listing
-EXCLUDE = {"mail", "smtp", "imap", "pop", "ftp", "cpanel", "webmail", "autodiscover"}
+EXCLUDE = {"mail", "smtp", "imap", "pop", "pop3", "autoconfig", "ftp", "cpanel", "webmail", "autodiscover"}
 
 PALETTE = [
     "#2563eb", "#e74c3c", "#3498db", "#1abc9c", "#f39c12",
@@ -94,22 +94,38 @@ def fetch_dns_records(token: str, zone_id: str) -> list[dict]:
     return records
 
 
-def public_hosts(records: list[dict], meta: dict) -> list[str]:
+LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def excluded_labels(value: str) -> set[str]:
+    if not value.strip():
+        raise DiscoveryError("Set HOMEPAGE_EXCLUDE to a JSON array of private labels.")
+    try:
+        labels = json.loads(value.lower())
+    except ValueError:
+        labels = None
+    if not isinstance(labels, list) or not all(
+        isinstance(label, str) and LABEL.fullmatch(label) for label in labels
+    ):
+        raise DiscoveryError("Invalid HOMEPAGE_EXCLUDE. Use a JSON array of labels.")
+    return set(labels)
+
+
+def public_hosts(records: list[dict], excluded: set[str]) -> list[str]:
     names = set()
+    blocked = EXCLUDE | excluded
     for record in records:
-        if record["type"] not in {"A", "AAAA", "CNAME"}:
-            continue
         name = record["name"].rstrip(".").lower()
         if not name.endswith(f".{DOMAIN}"):
             continue
         label = name.removesuffix(f".{DOMAIN}")
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) or label in EXCLUDE:
+        if not LABEL.fullmatch(label):
             continue
-        opted_in = ("homepage:public" in record.get("tags", []) or
-                    record.get("comment") == "homepage:public")
-        if meta.get(name, {}).get("publish") is True or opted_in:
-            names.add(name)
-    return sorted(names)
+        if record.get("comment") == "homepage:private" or "homepage:private" in record.get("tags", []):
+            blocked.add(label)
+        if record["type"] in {"A", "AAAA", "CNAME"}:
+            names.add(label)
+    return sorted(f"{label}.{DOMAIN}" for label in names - blocked)
 
 
 def summary(message: str) -> None:
@@ -256,6 +272,7 @@ def render(subdomains: list[str], meta: dict) -> str:
 def main() -> int:
     meta = json.loads(META_FILE.read_text(encoding="utf-8"))
     try:
+        excluded = excluded_labels(os.environ.get("HOMEPAGE_EXCLUDE", ""))
         records = fetch_dns_records(
             os.environ.get("CLOUDFLARE_DNS_TOKEN", ""),
             os.environ.get("CLOUDFLARE_ZONE_ID", ""),
@@ -264,7 +281,7 @@ def main() -> int:
         summary(f"{exc} Previous homepage retained.")
         return 1
 
-    hosts = set(public_hosts(records, meta))
+    hosts = set(public_hosts(records, excluded))
     previous = OUTPUT_FILE.read_text(encoding="utf-8") if OUTPUT_FILE.exists() else ""
     old_hosts = set(re.findall(r'<div class="full-domain">([^<]+)</div>', previous))
     summary(f"Public cards: {len(old_hosts)} → {len(hosts)} "

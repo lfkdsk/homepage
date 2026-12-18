@@ -37,9 +37,29 @@ class DiscoveryTests(unittest.TestCase):
         ]
         with patch.object(generator, "build_opener", return_value=opener):
             rows = generator.fetch_dns_records("test-token", "a" * 32)
-        self.assertEqual(generator.public_hosts(rows, {"blog.lfkdsk.org": {"publish": True}}),
+        self.assertEqual(generator.public_hosts(rows, {"private"}),
                          ["blog.lfkdsk.org", "free.lfkdsk.org", "new.lfkdsk.org"])
         self.assertIn("cursor=next", opener.open.call_args.args[0].full_url)
+
+    def test_default_listing_and_private_overrides(self):
+        rows = [
+            record("One.lfkdsk.org.", "A"), record("one.lfkdsk.org", "AAAA"),
+            record("two.lfkdsk.org"), record("three.lfkdsk.org", "AAAA"),
+            record("hide.lfkdsk.org", tags=["homepage:public"]),
+            dict(record("hide.lfkdsk.org", "AAAA"), comment="homepage:private"),
+            record("hidden.lfkdsk.org", tags=["homepage:private"]),
+            record("secret.lfkdsk.org", tags=["homepage:public"]),
+            record("smtp.lfkdsk.org"), record("lfkdsk.org"), record("-bad.lfkdsk.org"),
+        ]
+        blocked = generator.excluded_labels('["SECRET"]')
+        self.assertEqual(generator.public_hosts(rows, blocked),
+                         ["one.lfkdsk.org", "three.lfkdsk.org", "two.lfkdsk.org"])
+
+    def test_missing_or_invalid_exclusions_fail_closed(self):
+        for value in ("", "null", "{}", "[1]", '["host.lfkdsk.org"]', "bad"):
+            with self.subTest(value=value), self.assertRaises(generator.DiscoveryError):
+                generator.excluded_labels(value)
+        self.assertEqual(generator.excluded_labels("[]"), set())
 
     def test_second_page_502_rejects_partial_data(self):
         opener = Mock()
@@ -82,14 +102,14 @@ class DiscoveryTests(unittest.TestCase):
                 generator.datetime.now(generator.UTC).strftime("%Y-%m-%d %H:%M UTC"),
                 "2000-01-01 00:00 UTC")
             output.write_text(current)
-            with patch.object(generator, "META_FILE", meta), patch.object(generator, "OUTPUT_FILE", output), patch.dict(os.environ, {}, clear=True):
+            with patch.object(generator, "META_FILE", meta), patch.object(generator, "OUTPUT_FILE", output), patch.dict(os.environ, {"HOMEPAGE_EXCLUDE": "[]"}, clear=True):
                 self.assertEqual(generator.main(), 1)
                 self.assertEqual(output.read_text(), current)
                 with patch.object(generator, "fetch_dns_records", return_value=[]):
                     self.assertEqual(generator.main(), 0)
                     self.assertEqual(output.read_text(), current)
                 with patch.object(generator, "fetch_dns_records", return_value=[
-                    record("new.lfkdsk.org", tags=["homepage:public"])
+                    record("new.lfkdsk.org")
                 ]):
                     self.assertEqual(generator.main(), 0)
                     self.assertIn('href="https://new.lfkdsk.org"', output.read_text())
